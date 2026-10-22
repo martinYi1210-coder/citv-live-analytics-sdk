@@ -1,253 +1,225 @@
-const REPORT_ENDPOINT = "https://checker.citv.cn/api/v2/analytics/page-views"
-const VISITOR_ID_KEY = "citv_live_analytics:visitor_id"
-const REPORT_DELAY_MIN_MS = 3 * 60_000
-const REPORT_DELAY_JITTER_MS = 2 * 60_000
+import { version } from "../package.json"
+
+export const SDK_VERSION = version
+const DEFAULT_API_BASE = "https://checker.citv.cn/api/v2"
+const VISITOR_KEY = "taskhub:visitor_id:v1"
+const INSTANCE_KEY = "__taskhubAnalyticsV1__"
+const RETRY_DELAYS = [1000, 3000, 10000]
 
 export interface AnalyticsInitOptions {
   appid: string
-  ccid: string
+  apiBase?: string
+  debug?: boolean
 }
-
-export interface PageViewRequest {
+export interface HeartbeatRequest {
   appid: string
-  ccid: string
+  page_url: string
   visitor_id: string
+}
+export interface PageViewRequest extends HeartbeatRequest {
+  event_type: "page_view"
   event_id: string
   occurred_at: string
-  page_url: string
+  sdk_version: string
 }
-
 export interface Analytics {
   init(options: AnalyticsInitOptions): void
+  destroy(): void
 }
+type Browser = Window & { [INSTANCE_KEY]?: { destroy(): void } }
+const browser = typeof window === "undefined" ? null : window as Browser
+// Capture synchronously: currentScript is unavailable after this entry returns.
+const script = browser?.document.currentScript
+const autoOptions = script ? {
+  appid: script.getAttribute("data-appid") || "",
+  apiBase: script.getAttribute("data-api-base") || undefined,
+  debug: script.getAttribute("data-debug") === "true",
+} : null
 
-let fallbackVisitorId = ""
-let visibilityListenerAttached = false
-let reportTimer: number | null = null
-
-const pendingEvents = new Map<string, PageViewRequest>()
-
-function getBrowserWindow(): Window | null {
-  return typeof window === "undefined" ? null : window
+function byteLength(value: string): number {
+  return new TextEncoder().encode(value).length
 }
-
-function createUuid(): string {
-  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (character) => {
-    const random = Math.floor(Math.random() * 16)
-    const value = character === "x" ? random : (random & 0x3) | 0x8
-    return value.toString(16)
-  })
-}
-
-function getStorage(): Storage | null {
-  const browserWindow = getBrowserWindow()
-
-  if (!browserWindow) {
-    return null
-  }
-
-  try {
-    return browserWindow.localStorage
-  } catch {
-    return null
-  }
-}
-
 function isUuid(value: string): boolean {
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
-    value,
-  )
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+    && !/^0{8}-0{4}-0{4}-0{4}-0{12}$/.test(value)
 }
-
-function getVisitorId(): string {
-  const storage = getStorage()
-
-  if (storage) {
+function uuid(w: Window): string {
+  if (typeof w.crypto.randomUUID === "function") return w.crypto.randomUUID()
+  const bytes = w.crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 15) | 64
+  bytes[8] = (bytes[8] & 63) | 128
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("")
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+let memoryVisitor = ""
+function visitorId(w: Window): string {
+  for (const key of ["localStorage", "sessionStorage"] as const) {
     try {
-      const storedId = storage.getItem(VISITOR_ID_KEY)
-
-      if (storedId && isUuid(storedId)) {
-        fallbackVisitorId = storedId
-        return storedId
-      }
-    } catch {
-      // Fall back to page memory when localStorage is unavailable.
-    }
+      const storage = w[key]
+      const stored = storage.getItem(VISITOR_KEY)
+      if (stored && isUuid(stored)) return memoryVisitor = stored
+      if (!memoryVisitor) memoryVisitor = uuid(w)
+      storage.setItem(VISITOR_KEY, memoryVisitor)
+      return memoryVisitor
+    } catch { /* Storage may be blocked or full. */ }
   }
-
-  if (!fallbackVisitorId) {
-    fallbackVisitorId = createUuid()
-  }
-
-  if (storage) {
-    try {
-      storage.setItem(VISITOR_ID_KEY, fallbackVisitorId)
-    } catch {
-      // The in-memory visitor id remains usable for the current page.
-    }
-  }
-
-  return fallbackVisitorId
-}
-
-function sendWithBeacon(event: PageViewRequest): boolean {
-  const browserWindow = getBrowserWindow()
-
-  if (
-    !browserWindow ||
-    typeof browserWindow.navigator.sendBeacon !== "function"
-  ) {
-    return false
-  }
-
-  try {
-    const body = new Blob([JSON.stringify(event)], {
-      type: "application/json",
-    })
-    const accepted = browserWindow.navigator.sendBeacon(REPORT_ENDPOINT, body)
-
-    if (accepted) {
-      pendingEvents.delete(event.event_id)
-    }
-
-    return accepted
-  } catch {
-    return false
-  }
-}
-
-async function sendWithFetch(event: PageViewRequest): Promise<boolean> {
-  const browserWindow = getBrowserWindow()
-
-  if (typeof browserWindow?.fetch !== "function") {
-    return false
-  }
-
-  try {
-    const response = await browserWindow.fetch(REPORT_ENDPOINT, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(event),
-      keepalive: true,
-    })
-
-    if (!response.ok) {
-      return false
-    }
-
-    pendingEvents.delete(event.event_id)
-    return true
-  } catch {
-    return false
-  }
-}
-
-async function flushWithFetch(): Promise<void> {
-  for (const event of Array.from(pendingEvents.values())) {
-    await sendWithFetch(event)
-  }
-}
-
-function flushWithBeacon(): void {
-  for (const event of pendingEvents.values()) {
-    sendWithBeacon(event)
-  }
-}
-
-function attachVisibilityListener(browserWindow: Window): void {
-  if (visibilityListenerAttached) {
-    return
-  }
-
-  browserWindow.document.addEventListener("visibilitychange", () => {
-    if (browserWindow.document.visibilityState === "hidden") {
-      if (reportTimer !== null) {
-        browserWindow.clearTimeout(reportTimer)
-        reportTimer = null
-      }
-
-      flushWithBeacon()
-      void flushWithFetch()
-    }
-  })
-  visibilityListenerAttached = true
-}
-
-function scheduleReport(browserWindow: Window): void {
-  if (reportTimer !== null) {
-    return
-  }
-
-  const delay =
-    REPORT_DELAY_MIN_MS + Math.floor(Math.random() * REPORT_DELAY_JITTER_MS)
-
-  reportTimer = browserWindow.setTimeout(() => {
-    reportTimer = null
-    void flushWithFetch()
-  }, delay)
-}
-
-function validateIdentifier(name: "appid" | "ccid", value: unknown): string {
-  if (typeof value !== "string" || !value.trim()) {
-    throw new TypeError(`analytics.init: ${name} must be a non-empty string`)
-  }
-
-  const normalizedValue = value.trim()
-
-  if (normalizedValue.length > 128) {
-    throw new TypeError(`analytics.init: ${name} must not exceed 128 characters`)
-  }
-
-  return normalizedValue
+  return memoryVisitor ||= uuid(w)
 }
 
 export function init(options: AnalyticsInitOptions): void {
-  const appid = validateIdentifier("appid", options?.appid)
-  const ccid = validateIdentifier("ccid", options?.ccid)
-  const browserWindow = getBrowserWindow()
-
-  if (!browserWindow) {
-    throw new Error("analytics.init: a browser environment is required")
+  if (!browser || browser[INSTANCE_KEY]) return
+  const w = browser
+  const log = (...args: unknown[]) => {
+    if (options?.debug) {
+      try { console.debug("[TaskHub Analytics]", ...args) } catch { /* Stay silent. */ }
+    }
   }
-
-  const pageUrl = browserWindow.location.href
-
-  if (pageUrl.length > 2048) {
-    throw new TypeError("analytics.init: page_url must not exceed 2048 characters")
-  }
-
-  attachVisibilityListener(browserWindow)
-
-  const event: PageViewRequest = {
-    appid,
-    ccid,
-    visitor_id: getVisitorId(),
-    event_id: createUuid(),
-    occurred_at: new Date().toISOString(),
-    page_url: pageUrl,
-  }
-
-  pendingEvents.set(event.event_id, event)
-
-  if (
-    browserWindow.document.visibilityState === "hidden" &&
-    sendWithBeacon(event)
-  ) {
-    return
-  }
-
-  if (browserWindow.document.visibilityState === "hidden") {
-    void flushWithFetch()
-    return
-  }
-
-  scheduleReport(browserWindow)
+  try {
+    const appid = options?.appid
+    if (typeof appid !== "string" || !appid.trim() || byteLength(appid) > 64) {
+      log("Invalid appid: expected a non-empty string of at most 64 UTF-8 bytes")
+      return
+    }
+    const apiBase = (options.apiBase ?? DEFAULT_API_BASE).replace(/\/+$/, "")
+    if (!/^https?:$/.test(new URL(apiBase).protocol)) { log("Invalid apiBase"); return }
+    const visitor = visitorId(w)
+    let destroyed = false
+    let paused = false
+    let observedUrl = ""
+    let heartbeatTimer: number | undefined
+    let heartbeatBusy = false
+    let heartbeatPending = false
+    let lastHeartbeat = 0
+    const timers = new Set<number>()
+    const controllers = new Set<AbortController>()
+    const removers: Array<() => void> = []
+    const later = (callback: () => void, delay: number): number => {
+      const id = w.setTimeout(() => { timers.delete(id); callback() }, delay)
+      timers.add(id)
+      return id
+    }
+    const clearHeartbeat = () => {
+      if (heartbeatTimer !== undefined) {
+        w.clearTimeout(heartbeatTimer)
+        timers.delete(heartbeatTimer)
+        heartbeatTimer = undefined
+      }
+    }
+    const validUrl = (href: string): boolean => {
+      try {
+        if (/^https?:$/.test(new URL(href).protocol) && byteLength(href) <= 2048) return true
+      } catch { /* Skip unsupported URLs. */ }
+      log("Skipped invalid or oversized page_url", href)
+      return false
+    }
+    const post = async (path: string, payload: HeartbeatRequest): Promise<{ retry: boolean }> => {
+      const controller = new AbortController()
+      controllers.add(controller)
+      const timeout = later(() => controller.abort(), 8000)
+      try {
+        const response = await w.fetch(apiBase + path, {
+          method: "POST", mode: "cors", credentials: "omit", cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload), signal: controller.signal,
+        })
+        const data = await response.json().catch(() => null)
+        const detail = path.endsWith("page-views") ? data?.duplicate : data?.tracked
+        if (response.status === 202 && data?.accepted === true && typeof detail === "boolean") return { retry: false }
+        log("Unexpected response", path, response.status, data)
+        return { retry: response.status >= 500 && response.status <= 599 }
+      } catch (error) {
+        log("Request failed", path, error)
+        return { retry: true }
+      } finally {
+        w.clearTimeout(timeout)
+        timers.delete(timeout)
+        controllers.delete(controller)
+      }
+    }
+    const sendPV = async (payload: PageViewRequest, attempt = 0): Promise<void> => {
+      if (destroyed) return
+      const result = await post("/analytics/page-views", payload)
+      if (!destroyed && result.retry && attempt < RETRY_DELAYS.length) {
+        later(() => { void sendPV(payload, attempt + 1).catch(log) }, RETRY_DELAYS[attempt])
+      }
+    }
+    const scheduleHeartbeat = () => {
+      clearHeartbeat()
+      if (!destroyed && !paused) {
+        heartbeatTimer = later(() => { heartbeatTimer = undefined; requestHeartbeat() }, Math.max(0, 30000 - (Date.now() - lastHeartbeat)))
+      }
+    }
+    const sendHeartbeat = async (): Promise<void> => {
+      heartbeatBusy = true
+      heartbeatPending = false
+      lastHeartbeat = Date.now()
+      try {
+        const href = w.location.href
+        if (validUrl(href)) await post("/analytics/heartbeats", { appid, page_url: href, visitor_id: visitor })
+      } finally {
+        heartbeatBusy = false
+        if (!destroyed && !paused && heartbeatPending) requestHeartbeat()
+        else scheduleHeartbeat()
+      }
+    }
+    function requestHeartbeat(): void {
+      if (destroyed || paused) return
+      clearHeartbeat()
+      if (heartbeatBusy) { heartbeatPending = true; return }
+      void sendHeartbeat().catch(log)
+    }
+    const observe = (): boolean => {
+      if (destroyed) return false
+      const href = w.location.href
+      if (href === observedUrl) return false
+      observedUrl = href
+      if (validUrl(href)) {
+        const payload: PageViewRequest = {
+          appid, page_url: href, visitor_id: visitor, event_type: "page_view",
+          event_id: uuid(w), occurred_at: new Date().toISOString(), sdk_version: SDK_VERSION,
+        }
+        void sendPV(payload).catch(log)
+      }
+      requestHeartbeat()
+      return true
+    }
+    const safeObserve = () => { try { observe() } catch (error) { log(error) } }
+    for (const method of ["pushState", "replaceState"] as const) {
+      const original = w.history[method]
+      const wrapped: History[typeof method] = function (this: History, ...args: Parameters<History[typeof method]>) {
+        const result = original.apply(this, args)
+        safeObserve()
+        return result
+      }
+      w.history[method] = wrapped
+      removers.push(() => { if (w.history[method] === wrapped) w.history[method] = original })
+    }
+    const listen = (target: Window | Document, name: string, callback: () => void) => {
+      const safe = () => { try { callback() } catch (error) { log(error) } }
+      target.addEventListener(name, safe)
+      removers.push(() => target.removeEventListener(name, safe))
+    }
+    listen(w, "popstate", safeObserve)
+    listen(w, "hashchange", safeObserve)
+    listen(w, "pagehide", () => { paused = true; heartbeatPending = false; clearHeartbeat() })
+    const resume = () => { paused = false; if (!observe()) requestHeartbeat() }
+    listen(w, "pageshow", resume)
+    listen(w.document, "visibilitychange", () => { if (w.document.visibilityState === "visible") resume() })
+    const instance = {
+      destroy() {
+        destroyed = true
+        for (const id of timers) w.clearTimeout(id)
+        timers.clear()
+        for (const controller of controllers) controller.abort()
+        for (const remove of removers) remove()
+        if (w[INSTANCE_KEY] === instance) delete w[INSTANCE_KEY]
+      },
+    }
+    w[INSTANCE_KEY] = instance
+    safeObserve()
+  } catch (error) { log("Initialization failed", error) }
 }
-
-export const analytics: Analytics = Object.freeze({
-  init,
-})
-
+export function destroy(): void { browser?.[INSTANCE_KEY]?.destroy() }
+export const analytics: Analytics = Object.freeze({ init, destroy })
 export default analytics
+if (autoOptions) init(autoOptions)

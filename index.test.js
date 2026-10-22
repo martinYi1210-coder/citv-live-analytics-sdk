@@ -1,187 +1,163 @@
-import assert from "node:assert/strict";
-import test from "node:test";
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { webcrypto } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import vm from 'node:vm'
 
-const ENDPOINT = "https://checker.citv.cn/api/v2/analytics/page-views";
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-class MemoryStorage {
-  constructor() {
-    this.values = new Map();
-  }
-
-  getItem(key) {
-    return this.values.has(key) ? this.values.get(key) : null;
-  }
-
-  setItem(key, value) {
-    this.values.set(key, String(value));
-  }
+const bundle = readFileSync(new URL('./dist/citv-live-analytics-sdk.iife.js', import.meta.url), 'utf8')
+const tick = async () => { for (let i = 0; i < 20; i++) await Promise.resolve() }
+const uuidPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i
+function storage() {
+  const values = new Map()
+  return { getItem: k => values.get(k), setItem: (k, v) => values.set(k, v) }
 }
-
-function createBrowser(storage = new MemoryStorage()) {
-  const requests = [];
-  const beacons = [];
-  const timers = [];
-  const listeners = new Map();
-  const document = {
-    visibilityState: "visible",
-    addEventListener(name, listener) {
-      listeners.set(name, listener);
-    },
-  };
+function setup({ attrs = { 'data-appid': 'app-1' }, local = storage(), session = storage(), fetcher } = {}) {
+  const timers = new Map(), requests = [], listeners = new Map()
+  let next = 0
+  const target = prefix => ({
+    addEventListener(name, fn) { const key = prefix + name; if (!listeners.has(key)) listeners.set(key, new Set()); listeners.get(key).add(fn) },
+    removeEventListener(name, fn) { listeners.get(prefix + name)?.delete(fn) },
+  })
+  const document = { ...target('doc:'), visibilityState: 'visible', currentScript: {
+    hasAttribute: k => k in attrs, getAttribute: k => attrs[k] ?? null,
+  } }
   const window = {
-    document,
-    localStorage: storage,
-    location: { href: "https://example.test/live/room-001" },
-    setTimeout(callback, delay) {
-      timers.push({ callback, delay, cleared: false });
-      return timers.length;
-    },
-    clearTimeout(id) {
-      if (timers[id - 1]) {
-        timers[id - 1].cleared = true;
-      }
-    },
-    navigator: {
-      sendBeacon(url, body) {
-        beacons.push({ url, body });
-        return true;
-      },
-    },
+    ...target('win:'), document, crypto: webcrypto, localStorage: local, sessionStorage: session,
+    location: { href: 'https://example.com:8443/watch?room_id=001&source=a%2Fb#player' },
+    setTimeout(fn, delay) { timers.set(++next, { fn, delay }); return next },
+    clearTimeout(id) { timers.delete(id) },
     async fetch(url, options) {
-      requests.push({ url, options });
-      return { ok: true };
+      requests.push({ url, options, body: JSON.parse(options.body) })
+      return fetcher ? fetcher(url, options) : { status: 202, json: async () => ({ accepted: true, duplicate: false, tracked: false }) }
     },
-  };
-
-  return { window, storage, document, requests, beacons, listeners, timers };
+  }
+  window.history = Object.fromEntries(['pushState', 'replaceState'].map(method => [method, function (_state, _title, url) {
+    assert.equal(this, window.history)
+    if (url === 'throw') throw new Error('history error')
+    if (url) window.location.href = new URL(url, window.location.href).href
+    return 42
+  }]))
+  class ClockDate extends Date { static now() { return 1800000000000 } }
+  const context = vm.createContext({ window, console, TextEncoder, URL, AbortController, Date: ClockDate })
+  const load = () => vm.runInContext(bundle, context)
+  const emit = (name, doc = false) => { for (const fn of listeners.get((doc ? 'doc:' : 'win:') + name) ?? []) fn() }
+  const run = async delay => {
+    const entry = [...timers].find(([, t]) => t.delay === delay)
+    assert.ok(entry, `timer ${delay} exists`)
+    timers.delete(entry[0]); entry[1].fn(); await tick()
+  }
+  load()
+  return { window, document, requests, timers, load, emit, run, sdk: context.CITVLiveAnalytics }
 }
+const pvs = b => b.requests.filter(r => r.url.endsWith('page-views'))
+const hbs = b => b.requests.filter(r => r.url.endsWith('heartbeats'))
 
-async function loadFreshModule() {
-  return import(`./dist/index.js?test=${Date.now()}-${Math.random()}`);
-}
+test('script starts both channels, preserves URL, uses exact protocol and singleton', async () => {
+  const b = setup(); await tick()
+  assert.equal(pvs(b).length, 1); assert.equal(hbs(b).length, 1)
+  const pv = pvs(b)[0]
+  assert.deepEqual(Object.keys(pv.body).sort(), ['appid', 'event_id', 'event_type', 'occurred_at', 'page_url', 'sdk_version', 'visitor_id'])
+  assert.equal(pv.body.page_url, b.window.location.href)
+  assert.equal(pv.body.sdk_version, '1.1.0'); assert.equal(pv.body.event_type, 'page_view')
+  assert.match(pv.body.event_id, uuidPattern); assert.match(pv.body.visitor_id, uuidPattern)
+  assert.notEqual(pv.body.visitor_id, pv.body.event_id)
+  assert.deepEqual(Object.keys(hbs(b)[0].body).sort(), ['appid', 'page_url', 'visitor_id'])
+  assert.equal(hbs(b)[0].body.visitor_id, pv.body.visitor_id)
+  assert.equal(pv.options.mode, 'cors'); assert.equal(pv.options.credentials, 'omit'); assert.equal(pv.options.cache, 'no-store')
+  b.load(); await tick(); assert.equal(b.requests.length, 2)
+  assert.equal([...b.timers.values()].filter(t => t.delay === 30000).length, 1)
+  await b.run(30000); assert.equal(hbs(b).length, 2); assert.equal(pvs(b).length, 1)
+})
 
-test("init reports exactly one OpenAPI-compatible page view", async () => {
-  const browser = createBrowser();
-  globalThis.window = browser.window;
-  const module = await loadFreshModule();
+test('SPA deduplicates observations, retains A → B → A, restores history on destroy', async () => {
+  const b = setup(); await tick(); const a = b.window.location.href
+  assert.equal(b.window.history.pushState({}, '', '/b'), 42); b.emit('popstate'); b.emit('hashchange'); await tick()
+  b.window.history.replaceState({}, '', '/b'); await tick(); assert.equal(pvs(b).length, 2)
+  b.window.history.pushState({}, '', a); await tick(); assert.equal(pvs(b).length, 3)
+  assert.equal(new Set(pvs(b).map(r => r.body.event_id)).size, 3)
+  assert.throws(() => b.window.history.pushState({}, '', 'throw'), /history error/)
+  assert.equal(pvs(b).length, 3)
+  b.sdk.destroy(); assert.equal(b.timers.size, 0)
+  b.window.history.pushState({}, '', '/after'); await tick(); assert.equal(pvs(b).length, 3)
+})
 
-  assert.equal(module.track, undefined);
-  assert.equal(module.analytics.track, undefined);
+test('PV retries snapshot 3 times independently of heartbeat; 400 never retries', async () => {
+  const b = setup({ fetcher: async url => ({ status: url.endsWith('page-views') ? 500 : 503, json: async () => ({ error: 'failure' }) }) })
+  await tick(); const original = pvs(b)[0].options.body
+  b.window.history.pushState({}, '', '/new'); await tick()
+  for (const delay of [1000, 3000, 10000]) await b.run(delay)
+  assert.equal(pvs(b).filter(r => r.options.body === original).length, 4)
+  assert.equal(hbs(b).length, 2)
+  const bad = setup({ fetcher: async () => ({ status: 400, json: async () => ({ error: 'bad' }) }) }); await tick()
+  assert.equal([...bad.timers.values()].some(t => t.delay === 1000), false)
+})
 
-  const result = module.analytics.init({ appid: "app-1", ccid: "room-001" });
-  assert.equal(browser.requests.length, 0);
-  assert.equal(browser.timers.length, 1);
-  assert.ok(browser.timers[0].delay >= 3 * 60_000);
-  assert.ok(browser.timers[0].delay < 5 * 60_000);
+test('storage fallback, refresh persistence, byte limits and invalid config', async () => {
+  const local = storage(); const first = setup({ local }); await tick()
+  const second = setup({ local }); await tick()
+  assert.equal(pvs(first)[0].body.visitor_id, pvs(second)[0].body.visitor_id)
+  assert.notEqual(pvs(first)[0].body.event_id, pvs(second)[0].body.event_id)
+  const blocked = { getItem() { throw Error('blocked') }, setItem() { throw Error('blocked') } }
+  const session = storage(); const fallback = setup({ local: blocked, session }); await tick()
+  assert.equal(session.getItem('taskhub:visitor_id:v1'), pvs(fallback)[0].body.visitor_id)
+  const memory = setup({ local: blocked, session: blocked }); await tick()
+  memory.window.history.pushState({}, '', '/b'); await tick()
+  assert.equal(pvs(memory)[0].body.visitor_id, pvs(memory)[1].body.visitor_id)
+  for (const appid of ['', '中'.repeat(22)]) { const b = setup({ attrs: { 'data-appid': appid } }); await tick(); assert.equal(b.requests.length, 0) }
+  const b = setup(); await tick(); b.window.location.href = 'https://example.com/' + '中'.repeat(700); b.emit('popstate'); await tick()
+  assert.equal(pvs(b).length, 1); assert.equal(hbs(b).length, 1)
+})
 
-  browser.timers[0].callback();
-  await Promise.resolve();
+test('pagehide, bfcache and visibility resume without extra PV or timers', async () => {
+  const b = setup(); await tick(); b.emit('pagehide'); assert.equal(b.timers.size, 0)
+  b.emit('pageshow'); await tick(); assert.equal(pvs(b).length, 1); assert.equal(hbs(b).length, 2)
+  b.document.visibilityState = 'hidden'; b.emit('visibilitychange', true); await tick(); assert.equal(hbs(b).length, 2)
+  b.document.visibilityState = 'visible'; b.emit('visibilitychange', true); await tick(); assert.equal(hbs(b).length, 3)
+  assert.equal(b.timers.size, 1)
+})
 
-  assert.equal(result, undefined);
-  assert.equal(browser.requests.length, 1);
-  assert.equal(browser.requests[0].url, ENDPOINT);
-  assert.equal(browser.requests[0].options.method, "POST");
-  assert.equal(browser.requests[0].options.headers["Content-Type"], "application/json");
-  assert.equal(browser.requests[0].options.keepalive, true);
+test('in-flight heartbeat coalesces routes to latest URL', async () => {
+  let release
+  const b = setup({ fetcher: url => url.endsWith('heartbeats') ? new Promise(resolve => { release = () => resolve({ status: 202, json: async () => ({ accepted: true, tracked: true }) }) }) : Promise.resolve({ status: 202, json: async () => ({ accepted: true, duplicate: true }) }) })
+  await tick(); b.window.history.pushState({}, '', '/b'); b.window.history.pushState({}, '', '/c'); await tick()
+  assert.equal(hbs(b).length, 1); release(); await tick()
+  assert.equal(hbs(b).length, 2); assert.equal(hbs(b)[1].body.page_url, b.window.location.href)
+  release(); await tick(); assert.equal(b.timers.size, 1)
+})
 
-  const event = JSON.parse(browser.requests[0].options.body);
-  assert.deepEqual(Object.keys(event).sort(), [
-    "appid",
-    "ccid",
-    "event_id",
-    "occurred_at",
-    "page_url",
-    "visitor_id",
-  ]);
-  assert.equal(event.appid, "app-1");
-  assert.equal(event.ccid, "room-001");
-  assert.match(event.visitor_id, UUID_PATTERN);
-  assert.match(event.event_id, UUID_PATTERN);
-  assert.equal(event.page_url, browser.window.location.href);
-  assert.equal(new Date(event.occurred_at).toISOString(), event.occurred_at);
-});
+test('network failures and HTML responses are contained; custom base is normalized', async () => {
+  const b = setup({ attrs: { 'data-appid': 'app', 'data-api-base': 'https://api.test/v2///' }, fetcher: async url => {
+    if (url.endsWith('page-views')) throw Error('offline')
+    return { status: 200, json: async () => { throw Error('HTML') } }
+  } }); await tick()
+  assert.equal(pvs(b)[0].url, 'https://api.test/v2/analytics/page-views')
+  assert.ok([...b.timers.values()].some(t => t.delay === 1000))
+  assert.ok([...b.timers.values()].some(t => t.delay === 30000))
+})
 
-test("a refresh keeps visitor_id but creates a new page-view event", async () => {
-  const browser = createBrowser();
-  globalThis.window = browser.window;
-  const firstModule = await loadFreshModule();
-  firstModule.analytics.init({ appid: "app-1", ccid: "room-001" });
-  browser.timers[0].callback();
-  await Promise.resolve();
-  const firstEvent = JSON.parse(browser.requests[0].options.body);
+test('timeout aborts PV and heartbeat; heartbeat waits for regular cycle', async () => {
+  const b = setup({ fetcher: (_url, options) => new Promise((_resolve, reject) => {
+    options.signal.addEventListener('abort', () => reject(new Error('aborted')))
+  }) }); await tick()
+  await b.run(8000); await b.run(8000)
+  assert.equal(b.requests.length, 2)
+  assert.ok([...b.timers.values()].some(t => t.delay === 1000))
+  assert.ok([...b.timers.values()].some(t => t.delay > 29000 && t.delay <= 30000))
+  b.sdk.destroy(); assert.equal(b.timers.size, 0)
+})
 
-  const refreshedBrowser = createBrowser(browser.storage);
-  globalThis.window = refreshedBrowser.window;
-  const refreshedModule = await loadFreshModule();
-  refreshedModule.analytics.init({ appid: "app-1", ccid: "room-001" });
-  refreshedBrowser.timers[0].callback();
-  await Promise.resolve();
-  const refreshedEvent = JSON.parse(refreshedBrowser.requests[0].options.body);
+test('SSR import is safe and missing appid leaves manual init available', async () => {
+  const context = vm.createContext({ console, TextEncoder, URL, AbortController })
+  vm.runInContext(bundle, context)
+  assert.doesNotThrow(() => context.CITVLiveAnalytics.init({ appid: 'app' }))
+  const b = setup({ attrs: {} }); await tick(); assert.equal(b.requests.length, 0)
+  b.sdk.init({ appid: 'manual' }); await tick(); assert.equal(b.requests.length, 2)
+})
 
-  assert.equal(refreshedEvent.visitor_id, firstEvent.visitor_id);
-  assert.notEqual(refreshedEvent.event_id, firstEvent.event_id);
-});
-
-test("init uses sendBeacon when the page is already hidden", async () => {
-  const browser = createBrowser();
-  browser.document.visibilityState = "hidden";
-  globalThis.window = browser.window;
-  const { analytics } = await loadFreshModule();
-
-  analytics.init({ appid: "app-1", ccid: "room-001" });
-
-  assert.equal(browser.requests.length, 0);
-  assert.equal(browser.beacons.length, 1);
-  assert.equal(browser.beacons[0].url, ENDPOINT);
-  assert.equal(browser.beacons[0].body.type, "application/json");
-});
-
-test("a rejected beacon falls back to fetch with the same event", async () => {
-  const browser = createBrowser();
-  browser.document.visibilityState = "hidden";
-  browser.window.navigator.sendBeacon = () => false;
-  globalThis.window = browser.window;
-  const { analytics } = await loadFreshModule();
-
-  analytics.init({ appid: "app-1", ccid: "room-001" });
-  await Promise.resolve();
-
-  assert.equal(browser.requests.length, 1);
-  assert.equal(browser.requests[0].url, ENDPOINT);
-  assert.match(
-    JSON.parse(browser.requests[0].options.body).event_id,
-    UUID_PATTERN,
-  );
-});
-
-test("multiple init calls share one timer and are sent sequentially", async () => {
-  const browser = createBrowser();
-  globalThis.window = browser.window;
-  const { analytics } = await loadFreshModule();
-
-  analytics.init({ appid: "app-1", ccid: "room-001" });
-  analytics.init({ appid: "app-1", ccid: "room-002" });
-
-  assert.equal(browser.timers.length, 1);
-  browser.timers[0].callback();
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
-
-  assert.equal(browser.requests.length, 2);
-  assert.deepEqual(
-    browser.requests.map(({ options }) => JSON.parse(options.body).ccid),
-    ["room-001", "room-002"],
-  );
-});
-
-test("init validates appid and ccid", async () => {
-  const browser = createBrowser();
-  globalThis.window = browser.window;
-  const { analytics } = await loadFreshModule();
-
-  assert.throws(() => analytics.init(), /appid/);
-  assert.throws(() => analytics.init({ appid: "", ccid: "room-001" }), /appid/);
-  assert.throws(() => analytics.init({ appid: "app-1", ccid: "" }), /ccid/);
-});
+test('non-202 and malformed 202 are protocol failures without automatic PV retry', async () => {
+  for (const [status, data] of [[200, { accepted: true, duplicate: false }], [202, { accepted: false }], [202, { accepted: true }]]) {
+    const b = setup({ fetcher: async () => ({ status, json: async () => data }) }); await tick()
+    assert.equal([...b.timers.values()].some(t => t.delay === 1000), false)
+    assert.equal(b.timers.size, 1)
+  }
+})

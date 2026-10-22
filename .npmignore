@@ -5,3 +5,6 @@ tsconfig.json
 tsconfig.build.json
 vite.config.ts
 
+
+# Local integration reference
+/js-sdk-integration.md
