@@ -8,7 +8,7 @@ TaskHub 页面访问与在线心跳采集 SDK，当前版本 **1.1.0**。与框�
 <script
   defer
   src="https://cdn.jsdelivr.net/npm/@citv-cn/citv-live-analytics-sdk@1.1.0/dist/citv-live-analytics-sdk.iife.js"
-  data-appid="mantis-56uyhqb"
+  data-appid="saas-xxxx"
   data-api-base="https://checker.citv.cn/api/v2"
 ></script>
 ```
@@ -24,7 +24,7 @@ npm 集成保留手动初始化入口：
 ```ts
 import { analytics } from "@citv-cn/citv-live-analytics-sdk"
 
-analytics.init({ appid: "mantis-56uyhqb", debug: false })
+analytics.init({ appid: "saas-xxxx", debug: false })
 // 可选：analytics.destroy() 停止采集、取消请求并移除监听。
 ```
 
