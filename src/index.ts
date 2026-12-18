@@ -1,10 +1,18 @@
+import { watchJSMpeg } from "./jsmpeg"
 import { version } from "../package.json"
+import { createMediaProbe, mediaFingerprint, type MediaSnapshot } from "./media-detection"
 
 export const SDK_VERSION = version
 const DEFAULT_API_BASE = "https://checker.citv.cn/api/v2"
 const VISITOR_KEY = "taskhub:visitor_id:v1"
 const INSTANCE_KEY = "__taskhubAnalyticsV1__"
 const RETRY_DELAYS = [1000, 3000, 10000]
+const MEDIA_DWELL_MS = 10000
+const MEDIA_SCAN_MS = 2000
+const PAGE_VIEWS_PATH = "/analytics/page-views"
+const HEARTBEATS_PATH = "/analytics/heartbeats"
+const MEDIA_DETECTIONS_PATH = "/analytics/media-detections"
+type EventPath = typeof PAGE_VIEWS_PATH | typeof MEDIA_DETECTIONS_PATH
 
 export interface AnalyticsInitOptions {
   appid: string
@@ -18,6 +26,12 @@ export interface HeartbeatRequest {
 }
 export interface PageViewRequest extends HeartbeatRequest {
   event_type: "page_view"
+  event_id: string
+  occurred_at: string
+  sdk_version: string
+}
+interface MediaDetectionRequest extends HeartbeatRequest, MediaSnapshot {
+  event_type: "media_detection"
   event_id: string
   occurred_at: string
   sdk_version: string
@@ -90,18 +104,28 @@ export function init(options: AnalyticsInitOptions): void {
     let heartbeatBusy = false
     let heartbeatPending = false
     let lastHeartbeat = 0
+    let mediaTimer: number | undefined
+    let mediaDelay = MEDIA_DWELL_MS
+    let mediaDue = 0
+    let mediaProbe: ReturnType<typeof createMediaProbe> | undefined
+    let lastMediaFingerprint: string | undefined
     const timers = new Set<number>()
     const controllers = new Set<AbortController>()
     const removers: Array<() => void> = []
+    const jsmpeg = watchJSMpeg(w)
+    removers.push(jsmpeg.destroy)
     const later = (callback: () => void, delay: number): number => {
       const id = w.setTimeout(() => { timers.delete(id); callback() }, delay)
       timers.add(id)
       return id
     }
+    const cancelTimer = (id: number) => {
+      w.clearTimeout(id)
+      timers.delete(id)
+    }
     const clearHeartbeat = () => {
       if (heartbeatTimer !== undefined) {
-        w.clearTimeout(heartbeatTimer)
-        timers.delete(heartbeatTimer)
+        cancelTimer(heartbeatTimer)
         heartbeatTimer = undefined
       }
     }
@@ -123,25 +147,58 @@ export function init(options: AnalyticsInitOptions): void {
           body: JSON.stringify(payload), signal: controller.signal,
         })
         const data = await response.json().catch(() => null)
-        const detail = path.endsWith("page-views") ? data?.duplicate : data?.tracked
-        if (response.status === 202 && data?.accepted === true && typeof detail === "boolean") return { retry: false }
+        const detail = path === HEARTBEATS_PATH ? data?.tracked : data?.duplicate
+        if (response.status === 202 && data?.accepted === true
+          && (path === MEDIA_DETECTIONS_PATH || typeof detail === "boolean")) return { retry: false }
         log("Unexpected response", path, response.status, data)
         return { retry: response.status >= 500 && response.status <= 599 }
       } catch (error) {
         log("Request failed", path, error)
         return { retry: true }
       } finally {
-        w.clearTimeout(timeout)
-        timers.delete(timeout)
+        cancelTimer(timeout)
         controllers.delete(controller)
       }
     }
-    const sendPV = async (payload: PageViewRequest, attempt = 0): Promise<void> => {
+    const sendEvent = async (path: EventPath, payload: PageViewRequest | MediaDetectionRequest, attempt = 0): Promise<void> => {
       if (destroyed) return
-      const result = await post("/analytics/page-views", payload)
+      const result = await post(path, payload)
       if (!destroyed && result.retry && attempt < RETRY_DELAYS.length) {
-        later(() => { void sendPV(payload, attempt + 1).catch(log) }, RETRY_DELAYS[attempt])
+        later(() => { void sendEvent(path, payload, attempt + 1).catch(log) }, RETRY_DELAYS[attempt])
       }
+    }
+    const stopMediaTimer = () => {
+      if (mediaTimer === undefined) return
+      mediaDelay = Math.max(0, mediaDue - Date.now())
+      cancelTimer(mediaTimer)
+      mediaTimer = undefined
+    }
+    const scheduleMedia = () => {
+      if (!mediaProbe || destroyed || paused || mediaTimer !== undefined) return
+      if (w.document.visibilityState === "hidden") return
+      mediaDue = Date.now() + mediaDelay
+      mediaTimer = later(() => {
+        mediaTimer = undefined
+        const href = observedUrl
+        if (!mediaProbe || href !== w.location.href || destroyed || paused) return
+        try {
+          if (w.document.visibilityState === "hidden") return
+          const snapshot = mediaProbe()
+          const fingerprint = mediaFingerprint(snapshot)
+          if (fingerprint === lastMediaFingerprint) return
+          const payload: MediaDetectionRequest = {
+            ...snapshot, appid, page_url: href, visitor_id: visitor, event_type: "media_detection",
+            event_id: uuid(w), occurred_at: new Date().toISOString(), sdk_version: SDK_VERSION,
+          }
+          lastMediaFingerprint = fingerprint
+          void sendEvent(MEDIA_DETECTIONS_PATH, payload).catch(log)
+        } catch (error) {
+          log("Media detection failed", error)
+        } finally {
+          mediaDelay = MEDIA_SCAN_MS
+          scheduleMedia()
+        }
+      }, mediaDelay)
     }
     const scheduleHeartbeat = () => {
       clearHeartbeat()
@@ -155,7 +212,7 @@ export function init(options: AnalyticsInitOptions): void {
       lastHeartbeat = Date.now()
       try {
         const href = w.location.href
-        if (validUrl(href)) await post("/analytics/heartbeats", { appid, page_url: href, visitor_id: visitor })
+        if (validUrl(href)) await post(HEARTBEATS_PATH, { appid, page_url: href, visitor_id: visitor })
       } finally {
         heartbeatBusy = false
         if (!destroyed && !paused && heartbeatPending) requestHeartbeat()
@@ -172,13 +229,20 @@ export function init(options: AnalyticsInitOptions): void {
       if (destroyed) return false
       const href = w.location.href
       if (href === observedUrl) return false
+      const routeStart = observedUrl ? (w.performance?.timeOrigin ?? 0) + (w.performance?.now() ?? 0) : 0
       observedUrl = href
+      stopMediaTimer()
+      mediaProbe = undefined
+      lastMediaFingerprint = undefined
       if (validUrl(href)) {
         const payload: PageViewRequest = {
           appid, page_url: href, visitor_id: visitor, event_type: "page_view",
           event_id: uuid(w), occurred_at: new Date().toISOString(), sdk_version: SDK_VERSION,
         }
-        void sendPV(payload).catch(log)
+        void sendEvent(PAGE_VIEWS_PATH, payload).catch(log)
+        mediaProbe = createMediaProbe(w, routeStart, jsmpeg)
+        mediaDelay = MEDIA_DWELL_MS
+        scheduleMedia()
       }
       requestHeartbeat()
       return true
@@ -201,10 +265,22 @@ export function init(options: AnalyticsInitOptions): void {
     }
     listen(w, "popstate", safeObserve)
     listen(w, "hashchange", safeObserve)
-    listen(w, "pagehide", () => { paused = true; heartbeatPending = false; clearHeartbeat() })
-    const resume = () => { paused = false; if (!observe()) requestHeartbeat() }
+    listen(w, "pagehide", () => {
+      paused = true
+      heartbeatPending = false
+      clearHeartbeat()
+      stopMediaTimer()
+    })
+    const resume = () => {
+      paused = false
+      if (!observe()) requestHeartbeat()
+      scheduleMedia()
+    }
     listen(w, "pageshow", resume)
-    listen(w.document, "visibilitychange", () => { if (w.document.visibilityState === "visible") resume() })
+    listen(w.document, "visibilitychange", () => {
+      if (w.document.visibilityState === "visible") resume()
+      else stopMediaTimer()
+    })
     const instance = {
       destroy() {
         destroyed = true
