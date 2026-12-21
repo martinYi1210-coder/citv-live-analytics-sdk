@@ -1,6 +1,6 @@
 {
   "name": "@citv-cn/citv-live-analytics-sdk",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "轻量级直播间访问与事件数据采集 SDK。",
   "keywords": [
     "citv",

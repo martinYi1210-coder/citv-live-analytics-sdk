@@ -1,9 +1,10 @@
 import type { watchJSMpeg } from "./jsmpeg"
+import { readLessonSchedule, type LessonSchedule } from "./lesson-schedule"
 
 type MediaType = "live" | "vod" | "unknown"
 type Protocol = "http-flv" | "ws-flv" | "hls" | "mp4" | "dash" | "webrtc" | "unknown"
 
-interface MediaItem {
+interface MediaItem extends LessonSchedule {
   media_type: MediaType
   protocol: Protocol
   player: string
@@ -32,7 +33,6 @@ interface PlayerRegistry {
   getPlayers?(): Record<string, VideoJsPlayer | null>
 }
 
-const MAX_ITEMS = 20
 const encoder = new TextEncoder()
 
 function mediaUrl(value: string, base?: string): URL | null {
@@ -250,8 +250,11 @@ function readCanvases(root: Document | ShadowRoot, view: Window, routeStart: num
   return items
 }
 
-export function createMediaProbe(w: Window, routeStart: number, jsmpeg: JSMpegWatcher): () => MediaSnapshot {
+export function createMediaProbe(w: Window, routeStart: number, jsmpeg: JSMpegWatcher, appid: string): () => MediaSnapshot[] {
   const history = new WeakMap<HTMLVideoElement, PlaybackWindow>()
+  const page = new URL(w.location.href)
+  const hasLessonAdapter = appid === "qdd-bwfgv27j"
+    && page.hostname === "lsstudy.qdd.citv.cn" && page.pathname === "/live/live-room"
   return () => {
     const windows = new Set<Window>([w])
     const players = new Map<Window, Map<HTMLVideoElement, PlayerSource>>()
@@ -263,33 +266,33 @@ export function createMediaProbe(w: Window, routeStart: number, jsmpeg: JSMpegWa
       if (!players.has(view)) players.set(view, playerSources(view))
       items.push(...readCanvases(root, view, routeStart, jsmpeg))
       for (const video of Array.from(root.querySelectorAll("video"))) {
-        items.push(readVideo(video, players.get(view)?.get(video), history))
+        const item = readVideo(video, players.get(view)?.get(video), history)
+        if (hasLessonAdapter && view === w && item.play_url) {
+          Object.assign(item, readLessonSchedule(video, item.play_url))
+        }
+        items.push(item)
       }
     }
-    const hasVideo = items.length > 0
-    // Prefer live evidence over unknown and VOD when a page exceeds the API item limit.
-    const priority: Record<MediaType, number> = { live: 0, unknown: 1, vod: 2 }
-    items.sort((a, b) => priority[a.media_type] - priority[b.media_type])
-    if (items.length === 1) items[0].is_primary = true
-    if (!hasVideo || items.some(item => item.protocol === "unknown" && !(item.player === "jsmpeg" && item.play_url))) {
+    const videoCount = items.length
+    if (videoCount === 1) items[0].is_primary = true
+    if (!videoCount || items.some(item => item.protocol === "unknown" && !(item.player === "jsmpeg" && item.play_url))) {
       items.push(...resourceCandidates(windows, routeStart, items))
     }
-    const mediaList = items.slice(0, MAX_ITEMS)
-    const hasLive = mediaList.some(item => item.media_type === "live")
-    return {
-      has_video: hasVideo,
-      has_live: hasLive,
-      is_meaningful: hasVideo || hasLive,
-      media_list: mediaList,
-    }
+    if (!items.length) return [{ has_video: false, has_live: false, is_meaningful: false, media_list: [] }]
+    return items.map((item, index) => ({
+      has_video: index < videoCount,
+      has_live: item.media_type === "live",
+      is_meaningful: index < videoCount,
+      media_list: [item],
+    }))
   }
 }
 
 export function mediaFingerprint(snapshot: MediaSnapshot): string {
-  return JSON.stringify({
-    video: snapshot.has_video,
-    items: snapshot.media_list.map(item => JSON.stringify([
-      item.media_type, item.protocol, item.player, item.play_url, item.detect_method,
-    ])).sort(),
-  })
+  const [item] = snapshot.media_list
+  if (!item) return "[]"
+  return JSON.stringify([
+    snapshot.has_video, item.media_type, item.protocol, item.player, item.play_url, item.detect_method,
+    item.is_primary, item.live_title, item.start_time, item.end_time, item.live_status,
+  ])
 }

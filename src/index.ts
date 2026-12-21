@@ -118,7 +118,7 @@ export function init(options: AnalyticsInitOptions): void {
     let mediaDelay = MEDIA_DWELL_MS
     let mediaDue = 0
     let mediaProbe: ReturnType<typeof createMediaProbe> | undefined
-    let lastMediaFingerprint: string | undefined
+    let lastMediaFingerprints = new Set<string>()
     const timers = new Set<number>()
     const controllers = new Set<AbortController>()
     const removers: Array<() => void> = []
@@ -199,15 +199,21 @@ export function init(options: AnalyticsInitOptions): void {
         if (!mediaProbe || href !== w.location.href || destroyed || paused) return
         try {
           if (w.document.visibilityState === "hidden") return
-          const snapshot = mediaProbe()
-          const fingerprint = mediaFingerprint(snapshot)
-          if (fingerprint === lastMediaFingerprint) return
-          const payload: MediaDetectionRequest = {
-            ...snapshot, appid, page_url: href, visitor_id: visitor, event_type: "media_detection",
-            event_id: uuid(w), occurred_at: new Date().toISOString(), sdk_version: SDK_VERSION,
+          const snapshots = mediaProbe()
+          const occurredAt = new Date().toISOString()
+          const fingerprints = new Set<string>()
+          for (const snapshot of snapshots) {
+            const fingerprint = mediaFingerprint(snapshot)
+            if (fingerprints.has(fingerprint)) continue
+            fingerprints.add(fingerprint)
+            if (lastMediaFingerprints.has(fingerprint)) continue
+            const payload: MediaDetectionRequest = {
+              ...snapshot, appid, page_url: href, visitor_id: visitor, event_type: "media_detection",
+              event_id: uuid(w), occurred_at: occurredAt, sdk_version: SDK_VERSION,
+            }
+            void sendEvent(REPORT_TYPE.mediaDetection, payload).catch(log)
           }
-          lastMediaFingerprint = fingerprint
-          void sendEvent(REPORT_TYPE.mediaDetection, payload).catch(log)
+          lastMediaFingerprints = fingerprints
         } catch (error) {
           log("Media detection failed", error)
         } finally {
@@ -254,14 +260,14 @@ export function init(options: AnalyticsInitOptions): void {
       observedUrl = href
       stopMediaTimer()
       mediaProbe = undefined
-      lastMediaFingerprint = undefined
+      lastMediaFingerprints.clear()
       if (validUrl(href)) {
         const payload: PageViewRequest = {
           appid, page_url: href, visitor_id: visitor, event_type: "page_view",
           event_id: uuid(w), occurred_at: new Date().toISOString(), sdk_version: SDK_VERSION,
         }
         void sendEvent(REPORT_TYPE.pageView, payload).catch(log)
-        mediaProbe = createMediaProbe(w, routeStart, jsmpeg)
+        mediaProbe = createMediaProbe(w, routeStart, jsmpeg, appid)
         mediaDelay = MEDIA_DWELL_MS
         scheduleMedia()
       }
