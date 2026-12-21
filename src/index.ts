@@ -1,22 +1,27 @@
 import { watchJSMpeg } from "./jsmpeg"
 import { version } from "../package.json"
 import { createMediaProbe, mediaFingerprint, type MediaSnapshot } from "./media-detection"
+import { createReportEncryptor, REPORT_TYPE, type ReportPublicKey, type ReportType } from "./report-encryption"
+import { REPORT_PUBLIC_KEY } from "./report-public-key"
+
+export { REPORT_PUBLIC_KEY }
+export type { ReportPublicKey } from "./report-encryption"
 
 export const SDK_VERSION = version
 const DEFAULT_API_BASE = "https://checker.citv.cn/api/v2"
 const VISITOR_KEY = "taskhub:visitor_id:v1"
 const INSTANCE_KEY = "__taskhubAnalyticsV1__"
 const RETRY_DELAYS = [1000, 3000, 10000]
+const HEARTBEAT_INTERVAL_MS = 3 * 60 * 1000
 const MEDIA_DWELL_MS = 10000
 const MEDIA_SCAN_MS = 2000
-const PAGE_VIEWS_PATH = "/analytics/page-views"
-const HEARTBEATS_PATH = "/analytics/heartbeats"
-const MEDIA_DETECTIONS_PATH = "/analytics/media-detections"
-type EventPath = typeof PAGE_VIEWS_PATH | typeof MEDIA_DETECTIONS_PATH
+const REPORTS_PATH = "/analytics/reports"
+type EventType = typeof REPORT_TYPE.pageView | typeof REPORT_TYPE.mediaDetection
 
 export interface AnalyticsInitOptions {
   appid: string
   apiBase?: string
+  reportPublicKey?: ReportPublicKey
   debug?: boolean
 }
 export interface HeartbeatRequest {
@@ -44,6 +49,7 @@ type Browser = Window & { [INSTANCE_KEY]?: { destroy(): void } }
 const browser = typeof window === "undefined" ? null : window as Browser
 // Capture synchronously: currentScript is unavailable after this entry returns.
 const script = browser?.document.currentScript
+const scriptReportKey = script?.getAttribute("data-report-public-key")
 const autoOptions = script ? {
   appid: script.getAttribute("data-appid") || "",
   apiBase: script.getAttribute("data-api-base") || undefined,
@@ -95,7 +101,11 @@ export function init(options: AnalyticsInitOptions): void {
       return
     }
     const apiBase = (options.apiBase ?? DEFAULT_API_BASE).replace(/\/+$/, "")
-    if (!/^https?:$/.test(new URL(apiBase).protocol)) { log("Invalid apiBase"); return }
+    if (new URL(apiBase).protocol !== "https:") { log("Invalid apiBase"); return }
+    const configuredKey = options.reportPublicKey ?? (options === autoOptions && scriptReportKey ? JSON.parse(scriptReportKey) : undefined)
+    const reportKey = configuredKey ?? (apiBase === DEFAULT_API_BASE ? REPORT_PUBLIC_KEY : undefined)
+    if (!reportKey) { log("Missing report public key"); return }
+    const encryptReport = createReportEncryptor(w, reportKey)
     const visitor = visitorId(w)
     let destroyed = false
     let paused = false
@@ -136,36 +146,42 @@ export function init(options: AnalyticsInitOptions): void {
       log("Skipped invalid or oversized page_url", href)
       return false
     }
-    const post = async (path: string, payload: HeartbeatRequest): Promise<{ retry: boolean }> => {
+    const prepareReport = async (type: ReportType, event: object): Promise<string | undefined> => {
+      try { return await encryptReport(type, event) }
+      catch { log("Report encryption failed"); return undefined }
+    }
+    const postReport = async (body: string): Promise<{ retry: boolean }> => {
       const controller = new AbortController()
       controllers.add(controller)
       const timeout = later(() => controller.abort(), 8000)
       try {
-        const response = await w.fetch(apiBase + path, {
+        const response = await w.fetch(apiBase + REPORTS_PATH, {
           method: "POST", mode: "cors", credentials: "omit", cache: "no-store",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload), signal: controller.signal,
+          body, signal: controller.signal,
         })
         const data = await response.json().catch(() => null)
-        const detail = path === HEARTBEATS_PATH ? data?.tracked : data?.duplicate
-        if (response.status === 202 && data?.accepted === true
-          && (path === MEDIA_DETECTIONS_PATH || typeof detail === "boolean")) return { retry: false }
-        log("Unexpected response", path, response.status, data)
+        if (response.status === 202 && data?.accepted === true) return { retry: false }
+        log("Unexpected report response", response.status)
         return { retry: response.status >= 500 && response.status <= 599 }
-      } catch (error) {
-        log("Request failed", path, error)
+      } catch {
+        log("Report request failed")
         return { retry: true }
       } finally {
         cancelTimer(timeout)
         controllers.delete(controller)
       }
     }
-    const sendEvent = async (path: EventPath, payload: PageViewRequest | MediaDetectionRequest, attempt = 0): Promise<void> => {
+    const sendWithRetry = async (body: string, attempt = 0): Promise<void> => {
       if (destroyed) return
-      const result = await post(path, payload)
+      const result = await postReport(body)
       if (!destroyed && result.retry && attempt < RETRY_DELAYS.length) {
-        later(() => { void sendEvent(path, payload, attempt + 1).catch(log) }, RETRY_DELAYS[attempt])
+        later(() => { void sendWithRetry(body, attempt + 1).catch(log) }, RETRY_DELAYS[attempt])
       }
+    }
+    const sendEvent = async (type: EventType, payload: PageViewRequest | MediaDetectionRequest): Promise<void> => {
+      const body = await prepareReport(type, payload)
+      if (body) await sendWithRetry(body)
     }
     const stopMediaTimer = () => {
       if (mediaTimer === undefined) return
@@ -191,7 +207,7 @@ export function init(options: AnalyticsInitOptions): void {
             event_id: uuid(w), occurred_at: new Date().toISOString(), sdk_version: SDK_VERSION,
           }
           lastMediaFingerprint = fingerprint
-          void sendEvent(MEDIA_DETECTIONS_PATH, payload).catch(log)
+          void sendEvent(REPORT_TYPE.mediaDetection, payload).catch(log)
         } catch (error) {
           log("Media detection failed", error)
         } finally {
@@ -203,7 +219,7 @@ export function init(options: AnalyticsInitOptions): void {
     const scheduleHeartbeat = () => {
       clearHeartbeat()
       if (!destroyed && !paused) {
-        heartbeatTimer = later(() => { heartbeatTimer = undefined; requestHeartbeat() }, Math.max(0, 30000 - (Date.now() - lastHeartbeat)))
+        heartbeatTimer = later(() => { heartbeatTimer = undefined; requestHeartbeat() }, Math.max(0, HEARTBEAT_INTERVAL_MS - (Date.now() - lastHeartbeat)))
       }
     }
     const sendHeartbeat = async (): Promise<void> => {
@@ -212,7 +228,12 @@ export function init(options: AnalyticsInitOptions): void {
       lastHeartbeat = Date.now()
       try {
         const href = w.location.href
-        if (validUrl(href)) await post(HEARTBEATS_PATH, { appid, page_url: href, visitor_id: visitor })
+        if (validUrl(href)) {
+          const body = await prepareReport(REPORT_TYPE.heartbeat, {
+            appid, page_url: href, visitor_id: visitor, sent_at: new Date(lastHeartbeat).toISOString(),
+          })
+          if (body && !destroyed && !paused && href === w.location.href) await postReport(body)
+        }
       } finally {
         heartbeatBusy = false
         if (!destroyed && !paused && heartbeatPending) requestHeartbeat()
@@ -239,7 +260,7 @@ export function init(options: AnalyticsInitOptions): void {
           appid, page_url: href, visitor_id: visitor, event_type: "page_view",
           event_id: uuid(w), occurred_at: new Date().toISOString(), sdk_version: SDK_VERSION,
         }
-        void sendEvent(PAGE_VIEWS_PATH, payload).catch(log)
+        void sendEvent(REPORT_TYPE.pageView, payload).catch(log)
         mediaProbe = createMediaProbe(w, routeStart, jsmpeg)
         mediaDelay = MEDIA_DWELL_MS
         scheduleMedia()

@@ -45,5 +45,14 @@ pnpm-debug.log*
 .DS_Store
 Thumbs.db
 
-# Local integration reference
-/js-sdk-integration.md
+# Markdown documentation
+*.md
+
+# Test files and directories
+test/
+tests/
+__tests__/
+test.*
+test-*
+*.test.*
+*-test.*
